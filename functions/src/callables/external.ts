@@ -101,8 +101,9 @@ async function buildView(view: string, statementId?: string) {
   switch (view) {
     case 'carriers': return { carriers: reviewerCarriers(await read('carriers', CARRIER_FIELDS)) };
     case 'statements': {
+      // settings: the snapshot window, so the portal's bulk print can offer the rolling 12 months.
       const [statements, carriers] = await Promise.all([read('statements', STATEMENT_FIELDS), read('carriers', CARRIER_FIELDS)]);
-      return { statements: reviewerStatements(statements, carriers) };
+      return { settings, statements: reviewerStatements(statements, carriers) };
     }
     case 'book': {
       const [clients, policies, carriers, entries] = await Promise.all([read('clients', CLIENT_FIELDS), read('policies', POLICY_FIELDS), read('carriers', CARRIER_FIELDS), ledger()]);

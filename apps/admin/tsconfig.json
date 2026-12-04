@@ -27,6 +27,9 @@
       ],
       "@asm/shared/buyout-reports": [
         "../../packages/shared/src/buyout/render.ts"
+      ],
+      "@asm/shared/statement-bundle": [
+        "../../packages/shared/src/external/statementBundle.ts"
       ]
     }
   },

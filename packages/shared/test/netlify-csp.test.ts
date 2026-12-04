@@ -31,5 +31,9 @@ test('only PDFs are framed in the reviewer portal; everything else is downloaded
   const portal = readFileSync(fileURLToPath(new URL('../../../apps/admin/src/pages/ReviewerPortal.tsx', import.meta.url)), 'utf8');
   assert.match(portal, /if \(mode === 'download' \|\| r\.contentType !== 'application\/pdf'\) saveBlob\(r\.downloadName, blob\);/);
   assert.match(portal, /return new Blob\(\[bytes\], \{ type: r\.contentType \}\);/, 'the blob carries the server-chosen type (application/pdf for PDFs)');
-  assert.equal((portal.match(/<iframe /g) ?? []).length, 1);
+  // Two frames: the single original (above) and the bulk-print PDF, which the browser builds itself with pdf-lib
+  // and always types application/pdf.
+  assert.equal((portal.match(/<iframe /g) ?? []).length, 2);
+  assert.match(portal, /new Blob\(\[r\.bytes as BlobPart\], \{ type: 'application\/pdf' \}\)/);
+  assert.match(portal, /<iframe ref=\{frame\} title="Statements to print" src=\{result\.url\}/);
 });

@@ -5,12 +5,12 @@ import { ref as storageRef, uploadBytesResumable } from 'firebase/storage';
 import {
   formatBps, formatMonth, STATEMENT_CLASSIFICATION_LABELS, TRANSACTION_TYPE_LABELS,
   type Cents, type StatementClassification, type LineIssue, type ReconciliationResult, type StatedTotals, type StatementAdjustment, type SourceAccounting, type PayerSuggestion,
-  originalFileAccess,
+  originalFileAccess, statementRename,
 } from '@asm/shared';
 import { db, storage } from '../firebase';
 import { api } from '../api';
 import { useData } from '../data';
-import { Badge, Button, Card, DataTable, Empty, ErrorNote, Field, Modal, Money, PageHeader, Select, Stat, TextArea, cx, type Column } from '../ui';
+import { Badge, Button, Card, DataTable, Empty, ErrorNote, Field, Modal, Money, PageHeader, Select, Stat, TextArea, TextInput, cx, type Column } from '../ui';
 import { PostingPanel, type PostingInfo } from './StatementPosting';
 import { AiCorrectionHistory } from './StatementCorrections';
 import { ManualReconciliationPanel, type ManualStatementInfo } from './StatementManual';
@@ -31,6 +31,8 @@ interface StatementDoc {
   id: string;
   status: 'awaiting_upload' | 'processing' | 'needs_review' | 'discrepancy' | 'extraction_failed' | 'discarded' | 'approved' | 'posted';
   fileName: string;
+  /** The name it was uploaded under, kept when the statement is renamed. */
+  originalFileName?: string;
   fileType: 'pdf' | 'xlsx' | 'csv';
   originalPath?: string | null;
   size: number;
@@ -91,6 +93,52 @@ export function StatusBadge({ status }: { status: StatementDoc['status'] }) {
 async function sha256(buf: ArrayBuffer): Promise<string> {
   const h = await crypto.subtle.digest('SHA-256', buf);
   return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Rename a statement in the agency's lists. A label only: the original file, lines and posting are
+ * unchanged, and external reviewers never see it. The extension always stays the stored file's.
+ */
+export function RenameStatementDialog({ statement, onClose }: { statement: { id: string; fileName: string; fileType: string; originalFileName?: string } | null; onClose: () => void }) {
+  const ext = statement ? `.${statement.fileType}` : '';
+  const [name, setName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!statement) return;
+    setError(null);
+    setName(statement.fileName.toLowerCase().endsWith(ext.toLowerCase()) ? statement.fileName.slice(0, -ext.length) : statement.fileName);
+  }, [statement?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!statement) return null;
+  const preview = statementRename(name, statement.fileType);
+  const unchanged = preview.ok && preview.fileName === statement.fileName;
+  async function save() {
+    if (!preview.ok || unchanged) return;
+    setBusy(true); setError(null);
+    try { await api.renameStatement(statement!.id, name); onClose(); } catch (e) { setError(e instanceof Error ? e.message : 'Rename failed'); } finally { setBusy(false); }
+  }
+  return (
+    <Modal open title="Rename statement" onClose={onClose} width="max-w-md">
+      <form onSubmit={(e) => { e.preventDefault(); void save(); }}>
+        <Field label="Name">
+          <div className="flex items-center gap-1">
+            <TextInput autoFocus value={name} maxLength={200} onChange={(e) => setName(e.target.value)} />
+            <span className="text-sm text-slate-500">{ext}</span>
+          </div>
+        </Field>
+        <p className="mt-2 text-xs text-slate-600">
+          {preview.ok ? <>Will be saved as <b>{preview.fileName}</b>.</> : <span className="text-red-700">{preview.error}</span>}
+          {' '}Only the name changes — the original file, lines and posting stay as they are. Reviewers see carrier and month, never this name.
+        </p>
+        {statement.originalFileName && statement.originalFileName !== statement.fileName && <p className="mt-1 text-xs text-slate-500">Uploaded as “{statement.originalFileName}”.</p>}
+        <ErrorNote message={error} />
+        <div className="mt-4 flex justify-end gap-2">
+          <Button type="button" variant="secondary" onClick={onClose}>Cancel</Button>
+          <Button type="submit" disabled={busy || !preview.ok || unchanged}>{busy ? 'Saving…' : 'Rename'}</Button>
+        </div>
+      </form>
+    </Modal>
+  );
 }
 
 function useStatements() {
@@ -203,6 +251,7 @@ export function StatementQueuePage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showDiscarded, setShowDiscarded] = useState(false);
+  const [renaming, setRenaming] = useState<StatementDoc | null>(null);
 
   async function run(id: string, method: 'auto' | 'ai') {
     setBusy(id); setError(null);
@@ -232,6 +281,7 @@ export function StatementQueuePage() {
           {['extraction_failed', 'discrepancy', 'needs_review'].includes(r.status) && (
             <Button size="sm" variant="secondary" disabled={!!busy} onClick={() => void run(r.id, 'ai')}>Re-read with AI</Button>
           )}
+          {r.status !== 'processing' && <Button size="sm" variant="ghost" onClick={() => setRenaming(r)}>Rename</Button>}
         </div>
       ),
     },
@@ -249,6 +299,7 @@ export function StatementQueuePage() {
         <DataTable rows={visible} columns={columns} onRowClick={(r) => navigate(`/statements/${r.id}`)} searchText={(r) => `${r.fileName} ${r.carrierName ?? ''} ${r.statementMonth ?? ''}`}
           empty="No statements uploaded yet." />
       </Card>
+      <RenameStatementDialog statement={renaming} onClose={() => setRenaming(null)} />
     </div>
   );
 }
@@ -272,6 +323,7 @@ export function StatementReviewPage() {
   const [busy, setBusy] = useState(false);
   const [payer, setPayer] = useState('');
   const [discarding, setDiscarding] = useState(false);
+  const [renaming, setRenaming] = useState(false);
   const [reason, setReason] = useState('');
   // Same-month statements from this carrier, compared by content on the server; re-checked when this
   // statement changes (status, lines, classification or a confirmation).
@@ -366,13 +418,14 @@ export function StatementReviewPage() {
       <PageHeader
         title={stmt.payerId ? `${carrierById.get(stmt.payerId)?.name ?? stmt.carrierName} — ${stmt.statementMonth ? formatMonth(stmt.statementMonth) : ''}` : stmt.fileName}
         subtitle={<span className="flex flex-wrap items-center gap-2">
-          <StatusBadge status={stmt.status} /> {stmt.fileName} · {stmt.method ? METHOD[stmt.method] ?? stmt.method : 'not read yet'}
+          <StatusBadge status={stmt.status} /> {stmt.fileName}{stmt.originalFileName && stmt.originalFileName !== stmt.fileName ? <span className="text-slate-400"> (uploaded as {stmt.originalFileName})</span> : null} · {stmt.method ? METHOD[stmt.method] ?? stmt.method : 'not read yet'}
           {stmt.agencyCode && <> · agency code {stmt.agencyCode}</>}{stmt.statementDate && <> · dated {stmt.statementDate}</>}{stmt.pageCount ? <> · {stmt.pageCount} pages</> : null}
         </span>}
         actions={<>
           {/* The original can be viewed and downloaded in every status (posted included) once stored. */}
           <Button variant="secondary" disabled={busy || !original.available} title={original.available ? undefined : original.reason} onClick={() => void openOriginal()}>View original</Button>
           <Button variant="ghost" disabled={busy || !original.available} title={original.available ? undefined : original.reason} onClick={() => void downloadOriginal()}>Download original</Button>
+          {stmt.status !== 'processing' && <Button variant="ghost" onClick={() => setRenaming(true)}>Rename…</Button>}
           {stmt.status !== 'discarded' && stmt.status !== 'processing' && <Button variant="ghost" onClick={() => setDiscarding(true)}>Discard…</Button>}
         </>}
       />
@@ -528,6 +581,8 @@ export function StatementReviewPage() {
         <MatchDialog key={matching.id} statementId={stmt.id} payerId={stmt.payerId ?? null}
           line={lines.find((l) => l.id === matching.id) ?? matching} onClose={() => setMatching(null)} />
       )}
+
+      <RenameStatementDialog statement={renaming ? stmt : null} onClose={() => setRenaming(false)} />
 
       <Modal open={discarding} title="Discard this statement?" onClose={() => setDiscarding(false)} width="max-w-md">
         <p className="text-sm text-slate-600">The statement is set aside. Its original file and extracted lines are kept for the audit trail, and the same file can be uploaded again.</p>

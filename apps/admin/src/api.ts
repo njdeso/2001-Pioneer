@@ -128,6 +128,9 @@ export const api = {
       'processStatement', { statementId, method: 'manual', action, draft }, 120_000),
   setStatementPayer: (statementId: string, payerId: string) =>
     call<{ statementId: string; payerId: string }, { ok: true }>('setStatementPayer', { statementId, payerId }),
+  /** Rename a statement in the agency's lists (label only; reviewers never see it). */
+  renameStatement: (statementId: string, fileName: string) =>
+    call<{ statementId: string; fileName: string }, { fileName: string; changed: boolean }>('renameStatement', { statementId, fileName }),
   discardStatement: (statementId: string, reason: string) =>
     call<{ statementId: string; reason: string }, { ok: true }>('discardStatement', { statementId, reason }),
   checkAiConnection: (model?: string, skipRequest = false) =>

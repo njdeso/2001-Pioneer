@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { BundleItem } from '@asm/shared/statement-bundle';
 import {
-  formatMonth, DILIGENCE_CATEGORY_LABELS,
+  formatMonth, DILIGENCE_CATEGORY_LABELS, isMonth,
+  bundleDownloadName, bundleSelection, carrierCoverage, monthsBetween, periodLabel, rollingTwelvePeriod, type BundlePeriod,
   type ReviewerBook, type ReviewerCarrier, type ReviewerOverview, type ReviewerStatement, type ReviewerStatementDetail, type ReviewerTransaction, type ReviewerView, type ReviewerExport,
 } from '@asm/shared';
 import { api } from '../api';
@@ -100,7 +102,7 @@ export function ReviewerPortal({ preview = false }: { preview?: boolean }) {
         {!d ? <p className="text-sm text-slate-500">{busy ? 'Loading…' : ''}</p> : (
           <>
             {tab === 'overview' && d.overview && <OverviewView o={d.overview} />}
-            {tab === 'statements' && d.statements && <StatementsView rows={d.statements} />}
+            {tab === 'statements' && d.statements && <StatementsView rows={d.statements} settings={d.settings} organization={org} />}
             {tab === 'book' && d.book && <BookView b={d.book} />}
             {tab === 'carriers' && d.carriers && <CarriersView rows={d.carriers} />}
             {tab === 'transactions' && d.transactions && <TransactionsView rows={d.transactions} />}
@@ -163,11 +165,12 @@ function OverviewView({ o }: { o: ReviewerOverview }) {
   );
 }
 
-function StatementsView({ rows }: { rows: ReviewerStatement[] }) {
+function StatementsView({ rows, settings, organization }: { rows: ReviewerStatement[]; settings?: Payload['settings']; organization: string }) {
   const [openId, setOpenId] = useState<string | null>(null);
   const toggle = (id: string) => setOpenId((cur) => (cur === id ? null : id));
   return (
     <div className="space-y-4">
+      <BulkPrintPanel rows={rows} settings={settings} organization={organization} />
       <Section title="Commission statements">
         <p className="mb-2 text-xs text-slate-600">Only <b>Posted</b> statements are included in the commission totals. Disputed statements do not reconcile to the carrier's printed total and are shown with both figures. Open a statement for its commission lines and the carrier's original document.</p>
         {/* A row click opens the statement (as on the internal Statements page); so does the Open button. */}
@@ -185,6 +188,160 @@ function StatementsView({ rows }: { rows: ReviewerStatement[] }) {
       </Section>
       {openId && <StatementDetailView key={openId} statementId={openId} onClose={() => setOpenId(null)} />}
     </div>
+  );
+}
+
+// ---------------------------------------------------------------- bulk print
+
+const base64Bytes = (b64: string): Uint8Array => { const bin = atob(b64); const out = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; };
+const isoToday = () => new Date().toISOString().slice(0, 10);
+
+/**
+ * Print many statements at once: one carrier's rolling 12 months (or all carriers, or a chosen range)
+ * combined into a single PDF in the browser — an index, a separator page per statement, and each carrier
+ * PDF unchanged. Built only from the reviewer callables (each original fetched is audited as usual).
+ */
+function BulkPrintPanel({ rows, settings, organization }: { rows: ReviewerStatement[]; settings?: Payload['settings']; organization: string }) {
+  const rolling = useMemo(() => rollingTwelvePeriod(settings ?? null, isoToday()), [settings]);
+  const [mode, setMode] = useState<'rolling' | 'all' | 'custom'>('rolling');
+  const [from, setFrom] = useState(rolling.from);
+  const [to, setTo] = useState(rolling.to);
+  const [postedOnly, setPostedOnly] = useState(false);
+  const [separators, setSeparators] = useState(true);
+  const [job, setJob] = useState<{ scope: string; done: number; total: number } | null>(null);
+  const [result, setResult] = useState<{ url: string; blob: Blob; name: string; summary: string; missing: string[] } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const cancelled = useRef(false);
+  const frame = useRef<HTMLIFrameElement | null>(null);
+  const shownUrl = useRef<string | null>(null);
+  useEffect(() => { shownUrl.current = result?.url ?? null; }, [result]);
+  useEffect(() => () => { if (shownUrl.current) URL.revokeObjectURL(shownUrl.current); }, []);
+
+  const customOk = isMonth(from) && isMonth(to) && from <= to;
+  const period: BundlePeriod | null = mode === 'rolling' ? rolling : mode === 'custom' ? (customOk ? { from, to } : null) : null;
+  const invalid = mode === 'custom' && !customOk;
+  const coverage = useMemo(() => (invalid ? [] : carrierCoverage(rows, { period, postedOnly })), [rows, period?.from, period?.to, postedOnly, invalid]); // eslint-disable-line react-hooks/exhaustive-deps
+  const totalSelected = coverage.reduce((a, c) => a + c.statements, 0);
+
+  const build = async (payer: string | null) => {
+    const sel = bundleSelection(rows, { payer, period, postedOnly });
+    if (!sel.length) { setError('No statements match this choice.'); return; }
+    setError(null); cancelled.current = false;
+    setResult((r) => { if (r) URL.revokeObjectURL(r.url); return null; });
+    const scope = payer ?? 'All carriers';
+    setJob({ scope, done: 0, total: sel.length });
+    try {
+      const mod = await import('@asm/shared/statement-bundle');
+      const items: BundleItem[] = new Array(sel.length);
+      let done = 0, next = 0;
+      const fetchOne = async (i: number) => {
+        const st = sel[i];
+        try {
+          if (!st.hasOriginal) items[i] = { statement: st, source: { kind: 'missing', reason: 'Original not stored - contact the agency.' } };
+          else if (st.fileType === 'xlsx' || st.fileType === 'csv') {
+            const r = await api.getReviewerData<{ statement: ReviewerStatementDetail }>('statement', st.id);
+            items[i] = { statement: st, source: { kind: 'lines', detail: r.statement } };
+          } else {
+            const f = await api.getReviewerStatementFile(st.id);
+            items[i] = { statement: st, source: f.contentType === 'application/pdf' ? { kind: 'pdf', bytes: base64Bytes(f.base64) } : { kind: 'missing', reason: 'Not a PDF - use Download original.' } };
+          }
+        } catch (e) {
+          items[i] = { statement: st, source: { kind: 'missing', reason: `Could not be loaded (${e instanceof Error ? e.message.slice(0, 60) : 'error'}) - try again.` } };
+        }
+        done += 1;
+        setJob({ scope, done, total: sel.length });
+      };
+      // Three at a time: quick, without flooding the functions.
+      await Promise.all(Array.from({ length: Math.min(3, sel.length) }, async () => {
+        while (next < sel.length && !cancelled.current) await fetchOne(next++);
+      }));
+      if (cancelled.current) return;
+      const r = await mod.buildStatementBundle(items, {
+        agencyName: settings?.agencyName ?? 'Agency', scope, periodLabel: periodLabel(period), preparedFor: organization || 'due diligence',
+        generatedAt: new Date().toISOString(), separators,
+      });
+      const name = bundleDownloadName(payer, period, isoToday());
+      const blob = new Blob([r.bytes as BlobPart], { type: 'application/pdf' });
+      setResult({
+        url: URL.createObjectURL(blob), blob, name,
+        summary: `${r.included} statement${r.included === 1 ? '' : 's'} · ${r.pages} pages${r.printedFromLines ? ` · ${r.printedFromLines} spreadsheet statement${r.printedFromLines === 1 ? '' : 's'} printed from lines` : ''}`,
+        missing: r.notIncluded.map((n) => `${n.statement.payer} ${n.statement.statementMonth ? formatMonth(n.statement.statementMonth) : 'undated'}: ${n.reason}`),
+      });
+    } catch (e) {
+      setError(e instanceof Error ? `The PDF could not be prepared: ${e.message}` : 'The PDF could not be prepared.');
+    } finally {
+      setJob(null);
+    }
+  };
+  const print = () => {
+    try { frame.current?.contentWindow?.focus(); frame.current?.contentWindow?.print(); } catch { setError('Use the printer button in the viewer, or download the PDF and print it.'); }
+  };
+
+  return (
+    <Section title="Print statements in bulk">
+      <div className="flex flex-wrap items-end gap-3 text-sm">
+        <label className="block">
+          <span className="mb-1 block text-xs font-medium text-slate-600">Period</span>
+          <select className="rounded-md border border-slate-300 bg-white px-3 py-2 text-sm" value={mode} onChange={(e) => setMode(e.target.value as typeof mode)}>
+            <option value="rolling">Rolling 12 months ({periodLabel(rolling)})</option>
+            <option value="all">All months</option>
+            <option value="custom">Choose months…</option>
+          </select>
+        </label>
+        {mode === 'custom' && (
+          <>
+            <label className="block"><span className="mb-1 block text-xs font-medium text-slate-600">From</span><input type="month" className="rounded-md border border-slate-300 px-3 py-2 text-sm" value={from} onChange={(e) => setFrom(e.target.value)} /></label>
+            <label className="block"><span className="mb-1 block text-xs font-medium text-slate-600">To</span><input type="month" className="rounded-md border border-slate-300 px-3 py-2 text-sm" value={to} onChange={(e) => setTo(e.target.value)} /></label>
+          </>
+        )}
+        <label className="flex items-center gap-2 pb-2"><input type="checkbox" checked={postedOnly} onChange={(e) => setPostedOnly(e.target.checked)} /> Posted statements only</label>
+        <label className="flex items-center gap-2 pb-2"><input type="checkbox" checked={separators} onChange={(e) => setSeparators(e.target.checked)} /> Separator page before each statement</label>
+        <span className="flex-1" />
+        <Button disabled={!!job || invalid || !totalSelected} onClick={() => void build(null)}>All carriers — one PDF ({totalSelected})</Button>
+      </div>
+      {invalid && <p className="mt-2 text-xs text-red-700">Choose a From month on or before the To month.</p>}
+      <p className="mt-2 text-xs text-slate-500">Each PDF starts with an index (carrier, month, status, carrier total, posted, page). Carrier PDFs are reproduced unchanged; Excel/CSV statements are printed from their lines. Statements are in carrier and month order.</p>
+      <ErrorNote message={error} />
+      {job && (
+        <div className="mt-3 flex items-center gap-3 rounded border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-900">
+          <span>Preparing {job.scope}: {job.done} of {job.total} statements…</span>
+          <Button size="sm" variant="ghost" onClick={() => { cancelled.current = true; }}>Cancel</Button>
+        </div>
+      )}
+      {result && (
+        <div className="mt-3 space-y-2">
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <b>{result.name}</b><span className="text-slate-600">{result.summary}</span>
+            <span className="flex-1" />
+            <Button size="sm" onClick={print}>Print</Button>
+            <Button size="sm" variant="secondary" onClick={() => saveBlob(result.name, result.blob)}>Download PDF</Button>
+            <Button size="sm" variant="ghost" onClick={() => setResult((r) => { if (r) URL.revokeObjectURL(r.url); return null; })}>Close</Button>
+          </div>
+          {result.missing.length > 0 && (
+            <div className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+              <b>Not included ({result.missing.length}) — also listed on the PDF's index:</b>
+              {result.missing.map((m, i) => <div key={i}>{m}</div>)}
+            </div>
+          )}
+          <iframe ref={frame} title="Statements to print" src={result.url} className="h-[75vh] w-full rounded border border-slate-200" />
+        </div>
+      )}
+      <table className="mt-4 min-w-full text-sm">
+        <thead><tr className="text-left text-xs uppercase text-slate-500"><th>Carrier / wholesaler</th><th className="text-right">Statements</th><th className="text-right">Months with a statement</th><th>Months with none</th><th /></tr></thead>
+        <tbody>
+          {coverage.map((c) => (
+            <tr key={c.payer} className="border-t border-slate-100 align-top">
+              <td className="py-1.5">{c.payer}</td>
+              <td className="text-right">{c.statements}{c.withOriginal < c.statements && <span className="text-xs text-amber-700"> ({c.statements - c.withOriginal} without original)</span>}</td>
+              <td className="text-right">{period ? `${c.monthsCovered} of ${monthsBetween(period)}` : c.monthsCovered}</td>
+              <td className="px-3 text-xs text-slate-600">{c.missingMonths.length ? c.missingMonths.map(formatMonth).join(', ') : period ? '—' : ''}</td>
+              <td className="text-right"><Button size="sm" variant="secondary" disabled={!!job} onClick={() => void build(c.payer)}>{job?.scope === c.payer ? 'Preparing…' : 'Print PDF'}</Button></td>
+            </tr>
+          ))}
+          {!coverage.length && <tr><td colSpan={5} className="py-2 text-sm text-slate-500">No statements in this period.</td></tr>}
+        </tbody>
+      </table>
+    </Section>
   );
 }
 

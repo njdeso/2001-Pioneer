@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { onCall, HttpsError } from 'firebase-functions/v2/https';
 import { logger } from 'firebase-functions';
-import { originalFileAccess, originalFileDisposition } from '@asm/shared';
+import { originalFileAccess, originalFileDisposition, statementRename } from '@asm/shared';
 import { defineSecret } from 'firebase-functions/params';
 import { getStorage } from 'firebase-admin/storage';
 import type { DocumentData, DocumentReference, WriteBatch } from 'firebase-admin/firestore';
@@ -592,6 +592,35 @@ export const setStatementPayer = onCall(async (req) => {
     lines.docs.forEach((d) => tx.update(d.ref, { payerId }));
     audit(tx, actor, { action: 'set_payer', entityType: 'statement', entityId: statementId, summary: `Statement carrier set to ${carrier.get('name')}`, changes: { payerId: { before: snap.get('payerId') ?? null, after: payerId } } });
     return { ok: true };
+  });
+});
+
+const renameInput = z.object({
+  statementId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+  fileName: z.string().max(500),
+}).strict();
+
+/**
+ * Rename an uploaded statement (its name in the agency's lists). A label only: the stored original, its
+ * fingerprint, lines, matching, approval and posting are unchanged, so it is allowed in every status —
+ * posted included — except while the statement is being read. The first uploaded name is kept as
+ * originalFileName; every rename is in the audit log. External reviewers never see this name.
+ */
+export const renameStatement = onCall(async (req) => {
+  const actor = requireRole(req);
+  const input = parse(renameInput, req.data);
+  return db.runTransaction(async (tx) => {
+    const ref = db.collection('statements').doc(input.statementId);
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw new HttpsError('not-found', 'Statement not found.');
+    if (snap.get('status') === 'processing') throw new HttpsError('failed-precondition', 'The statement is being read. Rename it when reading has finished.');
+    const r = statementRename(input.fileName, snap.get('fileType') as string | undefined);
+    if (!r.ok) throw new HttpsError('invalid-argument', r.error, { fieldErrors: { fileName: r.error } });
+    const before = String(snap.get('fileName') ?? '');
+    if (r.fileName === before) return { fileName: before, changed: false };
+    tx.update(ref, { fileName: r.fileName, originalFileName: snap.get('originalFileName') ?? before, renamedAt: FieldValue.serverTimestamp(), renamedBy: actor.email, ...meta(actor, false) });
+    audit(tx, actor, { action: 'rename_statement', entityType: 'statement', entityId: input.statementId, summary: `Statement renamed from "${before}" to "${r.fileName}"`, changes: { fileName: { before, after: r.fileName } } });
+    return { fileName: r.fileName, changed: true };
   });
 });
 
