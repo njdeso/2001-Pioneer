@@ -11,7 +11,8 @@
     "./excel": "./src/excelRead.ts",
     "./excel-write": "./src/excelWrite.ts",
     "./pdf": "./src/pdfText.ts",
-    "./buyout-reports": "./src/buyout/render.ts"
+    "./buyout-reports": "./src/buyout/render.ts",
+    "./statement-bundle": "./src/external/statementBundle.ts"
   },
   "scripts": {
     "test": "node --import tsx --test test/*.test.ts",
