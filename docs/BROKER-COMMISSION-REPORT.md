@@ -31,5 +31,5 @@ partial period can show timing differences.
 - CSV with policy rows
 - Print (browser)
 
-Logic: `packages/shared/src/reports/brokerCommission.ts`; tests:
+Logic: `packages/shared/src/brokerPay/commissionReport.ts`; tests:
 `packages/shared/test/broker-commission-report.test.ts`.

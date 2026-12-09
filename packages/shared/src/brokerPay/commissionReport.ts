@@ -3,10 +3,14 @@ import type { Cents } from '../money.js';
 import type { Month } from '../period.js';
 import { UNASSIGNED_BROKER_ID } from '../schemas.js';
 import type { BrokerAdvance } from '../buyout/advances.js';
-import { centsToDecimal, csvCell, entryBrokerId, inRange, ledgerTotals, type LegacyBrokerFn, type MonthRange, type ReportEntry } from './ledger.js';
+import { centsToDecimal, csvCell, entryBrokerId, inRange, ledgerTotals, type LegacyBrokerFn, type MonthRange, type ReportEntry } from '../reports/ledger.js';
 
 /**
  * Broker Commission Reconciliation (owners only; never part of any Pioneer / due-diligence export).
+ *
+ * Kept in its own folder on purpose: it is the one place that reads BOTH the ledger and the broker
+ * payment records. reports/ (Pioneer-facing) must never see broker payments, and the buyout engine
+ * (buyout/) must never read the ledger; this report feeds neither.
  *
  * For each broker, every customer (account) assigned to them or allocated to them on the ledger:
  *   received  = commission received on the posted ledger (statement, retained and manual entries;

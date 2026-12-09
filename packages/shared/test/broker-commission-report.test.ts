@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { brokerCommissionCsv, brokerCommissionReport, differenceStatus, type AdvanceForReport, type PolicyForReport } from '../src/reports/brokerCommission.ts';
+import { brokerCommissionCsv, brokerCommissionReport, differenceStatus, type AdvanceForReport, type PolicyForReport } from '../src/brokerPay/commissionReport.ts';
 import type { LegacyBrokerFn, ReportEntry } from '../src/reports/ledger.ts';
 
 // Synthetic data only. B1 (50 %), B2 (40 % standard; P4 has a 60 % per-policy override stored on its entries).
