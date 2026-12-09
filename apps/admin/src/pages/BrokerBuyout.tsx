@@ -9,6 +9,7 @@ import { useData } from '../data';
 import { db } from '../firebase';
 import { Badge, Button, Card, ErrorNote, Field, Modal, Money, PageHeader, Select, Stat, TextInput } from '../ui';
 import { BuyoutSettlement } from './BuyoutSettlement';
+import { BrokerCommissionReport } from './BrokerCommissionReport';
 
 /**
  * Broker Buyout (owners only): the settlement dashboard (live preview, snapshots, statements), plus the
@@ -51,7 +52,7 @@ export function BrokerBuyoutPage() {
   const [q, setQ] = useState('');
   const [open, setOpen] = useState<string | null>(null);
   const [form, setForm] = useState<{ policy: Policy; advance?: BrokerAdvance } | null>(null);
-  const [tab, setTab] = useState<'settlement' | 'review' | 'import'>('settlement');
+  const [tab, setTab] = useState<'settlement' | 'commission' | 'review' | 'import'>('settlement');
 
   const reviews = useMemo(() => {
     const withAdvances = new Set(advances.map((a) => a.policyId));
@@ -86,11 +87,11 @@ export function BrokerBuyoutPage() {
         <Stat label="Policies requiring review" value={material} sub="Material advance issues" />
       </div>
       <div className="flex gap-2 border-b border-slate-200">
-        {(['settlement', 'review', 'import'] as const).map((t) => (
-          <button key={t} onClick={() => setTab(t)} className={`-mb-px border-b-2 px-3 py-2 text-sm ${tab === t ? 'border-ink font-semibold text-ink' : 'border-transparent text-slate-500'}`}>{t === 'settlement' ? 'Settlement' : t === 'review' ? 'Advance review' : 'Import advances'}</button>
+        {(['settlement', 'commission', 'review', 'import'] as const).map((t) => (
+          <button key={t} onClick={() => setTab(t)} className={`-mb-px border-b-2 px-3 py-2 text-sm ${tab === t ? 'border-ink font-semibold text-ink' : 'border-transparent text-slate-500'}`}>{t === 'settlement' ? 'Settlement' : t === 'commission' ? 'Commission report' : t === 'review' ? 'Advance review' : 'Import advances'}</button>
         ))}
       </div>
-      {tab === 'settlement' ? <BuyoutSettlement advances={advances} terms={terms} /> : tab === 'import' ? <AdvanceImport /> : (
+      {tab === 'settlement' ? <BuyoutSettlement advances={advances} terms={terms} /> : tab === 'commission' ? <BrokerCommissionReport advances={advances} /> : tab === 'import' ? <AdvanceImport /> : (
         <Card>
           <div className="mb-3 grid grid-cols-2 gap-3 md:grid-cols-4">
             <Field label="Review as of" hint="Which term is current; the closing date later"><TextInput type="date" value={asOf} onChange={(e) => setAsOf(e.target.value || today())} /></Field>
