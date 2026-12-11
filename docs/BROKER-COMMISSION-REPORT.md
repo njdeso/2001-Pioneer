@@ -15,6 +15,16 @@ with ledger commission or payments allocated to the broker), with a per-policy b
 | Actually paid | Active (not voided) broker advance-payment records. |
 | Difference | Actually paid − should have been paid. Positive = paid more than the commission received supports; negative = the broker is owed. |
 
+**Every policy status is included:** active, pending, cancelled and expired policies in the book
+(each policy row shows its status), plus *past policies* — cancelled or expired policies never imported
+into the book — that were recorded in Statement Matching ("Record it as a past policy…") and
+attributed to a broker. Past policies post to suspense with no stored broker allocation, so the report
+uses the attributed broker's standard % for "should have been paid". A past policy linked to an
+existing customer appears under that customer; otherwise it appears under the insured name, marked
+"not in customer list". Past-policy lines with no broker attributed are counted below the table so
+they can be attributed. The **Policy status** filter limits the report (and its totals and CSV) to
+active/pending or to cancelled & expired. This never affects the buyout engine.
+
 Carrier-level entries (bonuses, profit sharing) and unassigned policies belong to the agency and are
 left out; the report shows how many.
 
