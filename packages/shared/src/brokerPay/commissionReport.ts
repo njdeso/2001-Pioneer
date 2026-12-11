@@ -1,5 +1,5 @@
-import { isReportable } from '../aggregate.js';
-import type { Cents } from '../money.js';
+import { brokerSplit, isReportable } from '../aggregate.js';
+import type { BasisPoints, Cents } from '../money.js';
 import type { Month } from '../period.js';
 import { UNASSIGNED_BROKER_ID } from '../schemas.js';
 import type { BrokerAdvance } from '../buyout/advances.js';
@@ -22,6 +22,12 @@ import { centsToDecimal, csvCell, entryBrokerId, inRange, ledgerTotals, type Leg
  *   difference = paid − owed  (positive: broker was paid more than the commission received supports;
  *                negative: broker is owed money)
  *
+ * Every policy status is included: active, pending, cancelled and expired policies in the book, plus
+ * "past policies" (cancelled or expired policies never imported into the book) that a person recorded
+ * in Statement Matching and attributed to a broker. Those post to suspense with no stored broker
+ * allocation, so here the broker share is the attributed broker's standard % of the commission
+ * received. This is internal reporting only and never affects the buyout engine.
+ *
  * Period filter: ledger entries by statement month; advance payments by payment month (the term's
  * effective month when no payment date was recorded). Because brokers are paid the full-term share
  * upfront while carriers pay over the term, a partial period shows timing differences — run it with
@@ -39,8 +45,14 @@ export interface BrokerCommissionAmounts {
   differenceCents: Cents;
 }
 
+export type ReportPolicyStatus = 'active' | 'pending' | 'cancelled' | 'expired' | 'unknown';
+
 export interface BrokerCommissionPolicyRow extends BrokerCommissionAmounts {
   policyId: string;
+  /** Status of the policy in the book, or the status recorded for a past policy. */
+  policyStatus: ReportPolicyStatus;
+  /** Set for a past policy (not in the book) recorded in Statement Matching. */
+  past: { policyNumber: string; insuredName: string; carrierId: string | null } | null;
   /** The policy is currently assigned to this broker. */
   assigned: boolean;
   ledgerEntries: number;
@@ -49,6 +61,10 @@ export interface BrokerCommissionPolicyRow extends BrokerCommissionAmounts {
 
 export interface BrokerCommissionClientRow extends BrokerCommissionAmounts {
   clientId: string;
+  /** Insured name when the row is a past policy not linked to a customer record. */
+  insuredName: string | null;
+  /** Number of this customer's rows (policies) by status. */
+  statusCounts: Partial<Record<ReportPolicyStatus, number>>;
   /** Policies of this customer currently assigned to this broker. */
   assignedPolicies: number;
   ledgerEntries: number;
@@ -68,10 +84,16 @@ export interface BrokerCommissionReport extends BrokerCommissionAmounts {
   agencyOnlyEntries: number;
   /** Entries without a stored allocation whose broker share came from the policy's current broker. */
   legacyEntries: number;
+  /** Past-policy entries in the period with no broker attributed (attribute them in Statement Matching). */
+  unattributedPastEntries: number;
 }
 
 const NO_POLICY = '__no_policy__';
 const NO_CLIENT = '__no_client__';
+const PAST = '__past__:';
+const STATUSES: readonly ReportPolicyStatus[] = ['active', 'pending', 'cancelled', 'expired', 'unknown'];
+const asStatus = (s: string | null | undefined): ReportPolicyStatus => (STATUSES as readonly string[]).includes(s ?? '') ? (s as ReportPolicyStatus) : 'unknown';
+const norm = (x: string) => x.trim().replace(/\s+/g, ' ').toUpperCase();
 
 export function advanceMonth(a: Pick<AdvanceForReport, 'paymentDate' | 'termEffectiveDate'>): Month {
   return (a.paymentDate ?? a.termEffectiveDate).slice(0, 7);
@@ -85,9 +107,13 @@ export function brokerCommissionReport(input: {
   advances: Iterable<AdvanceForReport>;
   policies: Iterable<PolicyForReport>;
   legacyBroker?: LegacyBrokerFn;
+  /** Standard broker share, used for past policies (no stored allocation). Missing = 0. */
+  brokerShareBps?: (brokerId: string) => BasisPoints | null | undefined;
   range?: Partial<MonthRange> | null;
   /** Limit to one broker. */
   brokerId?: string | null;
+  /** Limit to policies with these statuses (default: every status). */
+  policyStatuses?: readonly ReportPolicyStatus[] | null;
 }): BrokerCommissionReport {
   const range = input.range && (input.range.from || input.range.to) ? input.range : null;
   const policyById = new Map<string, PolicyForReport>();
@@ -95,7 +121,7 @@ export function brokerCommissionReport(input: {
   const wanted = (b: string | null | undefined): b is string => !!b && b !== UNASSIGNED_BROKER_ID && (!input.brokerId || b === input.brokerId);
 
   // broker → client → policy → { entries, advances }
-  type Cell = { entries: ReportEntry[]; advances: AdvanceForReport[]; assigned: boolean };
+  type Cell = { entries: ReportEntry[]; past: ReportEntry[]; advances: AdvanceForReport[]; assigned: boolean };
   const tree = new Map<string, Map<string, Map<string, Cell>>>();
   const cell = (b: string, c: string, p: string): Cell => {
     let cm = tree.get(b);
@@ -103,7 +129,7 @@ export function brokerCommissionReport(input: {
     let pm = cm.get(c);
     if (!pm) cm.set(c, (pm = new Map()));
     let x = pm.get(p);
-    if (!x) pm.set(p, (x = { entries: [], advances: [], assigned: false }));
+    if (!x) pm.set(p, (x = { entries: [], past: [], advances: [], assigned: false }));
     return x;
   };
 
@@ -114,8 +140,21 @@ export function brokerCommissionReport(input: {
 
   let agencyOnly = 0;
   let legacy = 0;
+  let unattributedPast = 0;
+  const pastInfo = new Map<string, { status: ReportPolicyStatus; policyNumber: string; insuredName: string; carrierId: string | null }>();
   for (const e of input.entries) {
     if (!isReportable(e) || !inRange(e, range)) continue;
+    const h = e.historical;
+    if (h && !e.policyId) {
+      // Past policy (cancelled / expired, not in the book): broker comes from the person's attribution.
+      if (!h.attributedBrokerId || h.attributedBrokerId === UNASSIGNED_BROKER_ID) { unattributedPast++; agencyOnly++; continue; }
+      if (!wanted(h.attributedBrokerId)) continue;
+      const clientId = h.clientId || `${PAST}${norm(h.insuredName)}`;
+      const policyKey = `${PAST}${h.carrierId ?? ''}:${norm(h.policyNumber)}`;
+      cell(h.attributedBrokerId, clientId, policyKey).past.push(e);
+      pastInfo.set(policyKey, { status: asStatus(h.policyStatus), policyNumber: h.policyNumber, insuredName: h.insuredName, carrierId: h.carrierId });
+      continue;
+    }
     const b = entryBrokerId(e, input.legacyBroker);
     if (!b || b === UNASSIGNED_BROKER_ID) { agencyOnly++; continue; }
     if (!wanted(b)) continue;
@@ -138,26 +177,41 @@ export function brokerCommissionReport(input: {
     const clients: BrokerCommissionClientRow[] = [];
     for (const [clientId, pm] of cm) {
       const policies: BrokerCommissionPolicyRow[] = [];
+      let insuredName: string | null = null;
       for (const [policyId, c] of pm) {
         const t = ledgerTotals(c.entries, input.legacyBroker);
+        const pastGross = c.past.reduce((s, e) => s + e.amountCents, 0);
+        const pastBroker = brokerSplit(pastGross, input.brokerShareBps?.(brokerId) ?? 0).broker;
+        const info = pastInfo.get(policyId);
+        if (info && clientId.startsWith(PAST)) insuredName = info.insuredName;
         policies.push({
-          policyId, assigned: c.assigned, ledgerEntries: c.entries.length, advanceRecords: c.advances.length,
-          ...amounts(t.grossCents, t.brokerCents, c.advances.reduce((s, a) => s + a.amountPaidCents, 0)),
+          policyId, assigned: c.assigned, ledgerEntries: c.entries.length + c.past.length, advanceRecords: c.advances.length,
+          policyStatus: info ? info.status : asStatus(policyById.get(policyId)?.status ?? (policyId === NO_POLICY ? 'unknown' : 'active')),
+          past: info ? { policyNumber: info.policyNumber, insuredName: info.insuredName, carrierId: info.carrierId } : null,
+          ...amounts(t.grossCents + pastGross, t.brokerCents + pastBroker, c.advances.reduce((s, a) => s + a.amountPaidCents, 0)),
         });
       }
+      if (input.policyStatuses?.length) {
+        const keep = new Set(input.policyStatuses);
+        for (let i = policies.length - 1; i >= 0; i--) if (!keep.has(policies[i].policyStatus)) policies.splice(i, 1);
+        if (!policies.length) continue;
+      }
+      const statusCounts: Partial<Record<ReportPolicyStatus, number>> = {};
+      for (const p of policies) if (p.policyId !== NO_POLICY) statusCounts[p.policyStatus] = (statusCounts[p.policyStatus] ?? 0) + 1;
       policies.sort((x, y) => x.policyId.localeCompare(y.policyId));
       clients.push({
-        clientId, policies,
+        clientId, policies, insuredName, statusCounts,
         assignedPolicies: policies.filter((p) => p.assigned).length,
         ledgerEntries: policies.reduce((s, p) => s + p.ledgerEntries, 0),
         advanceRecords: policies.reduce((s, p) => s + p.advanceRecords, 0),
         ...add(policies),
       });
     }
+    if (input.policyStatuses?.length && !clients.length) continue;
     brokers.push({ brokerId, clients, ...add(clients) });
   }
   brokers.sort((x, y) => x.brokerId.localeCompare(y.brokerId));
-  return { brokers, range, agencyOnlyEntries: agencyOnly, legacyEntries: legacy, ...add(brokers) };
+  return { brokers, range, agencyOnlyEntries: agencyOnly, legacyEntries: legacy, unattributedPastEntries: unattributedPast, ...add(brokers) };
 }
 
 export type DifferenceStatus = 'balanced' | 'overpaid' | 'underpaid';
@@ -171,7 +225,7 @@ export const DIFFERENCE_STATUS_LABELS: Record<DifferenceStatus, string> = {
 };
 
 export const BROKER_COMMISSION_CSV_HEADERS = [
-  'broker', 'customer', 'row_type', 'policy_number', 'policies_assigned', 'commission_received', 'should_have_been_paid', 'actually_paid', 'difference_paid_minus_owed', 'status',
+  'broker', 'customer', 'row_type', 'policy_number', 'policies_assigned', 'commission_received', 'should_have_been_paid', 'actually_paid', 'difference_paid_minus_owed', 'status', 'policy_status',
 ] as const;
 
 export interface BrokerCommissionCsvLookups {
@@ -183,17 +237,17 @@ export interface BrokerCommissionCsvLookups {
 /** Internal CSV (contains broker information — never give it to the buyer). Customer rows, optional policy rows, broker subtotals and a grand total. */
 export function brokerCommissionCsv(report: BrokerCommissionReport, lookups: BrokerCommissionCsvLookups, opts: { policyRows?: boolean } = {}): string {
   const money = (c: Cents) => csvCell(centsToDecimal(c), 'number');
-  const line = (broker: string, customer: string, type: string, policy: string, assigned: number | '', a: BrokerCommissionAmounts) =>
+  const line = (broker: string, customer: string, type: string, policy: string, assigned: number | '', a: BrokerCommissionAmounts, policyStatus = '') =>
     [csvCell(broker), csvCell(customer), csvCell(type), csvCell(policy), csvCell(assigned === '' ? '' : String(assigned), 'number'),
-      money(a.receivedCents), money(a.owedCents), money(a.paidCents), money(a.differenceCents), csvCell(DIFFERENCE_STATUS_LABELS[differenceStatus(a.differenceCents)])].join(',');
-  const clientName = (id: string) => (id === NO_CLIENT ? '(no customer)' : lookups.clientName(id));
-  const policyNumber = (id: string) => (id === NO_POLICY ? '(no policy)' : lookups.policyNumber(id));
+      money(a.receivedCents), money(a.owedCents), money(a.paidCents), money(a.differenceCents), csvCell(DIFFERENCE_STATUS_LABELS[differenceStatus(a.differenceCents)]), csvCell(policyStatus)].join(',');
+  const pastLabel = (p: BrokerCommissionPolicyRow) => (p.past ? `${p.past.policyNumber} (past policy, not in book)` : p.policyId === NO_POLICY ? '(no policy)' : lookups.policyNumber(p.policyId));
   const out = [BROKER_COMMISSION_CSV_HEADERS.join(',')];
   for (const b of report.brokers) {
     const bn = lookups.brokerName(b.brokerId);
     for (const c of b.clients) {
-      out.push(line(bn, clientName(c.clientId), 'customer', '', c.assignedPolicies, c));
-      if (opts.policyRows) for (const p of c.policies) out.push(line(bn, clientName(c.clientId), 'policy', policyNumber(p.policyId), p.assigned ? 1 : 0, p));
+      const cn = customerLabel(c, lookups.clientName);
+      out.push(line(bn, cn, 'customer', '', c.assignedPolicies, c, statusSummary(c.statusCounts)));
+      if (opts.policyRows) for (const p of c.policies) out.push(line(bn, cn, 'policy', pastLabel(p), p.assigned ? 1 : 0, p, POLICY_STATUS_LABELS[p.policyStatus]));
     }
     out.push(line(bn, '', 'broker_total', '', b.clients.reduce((s, c) => s + c.assignedPolicies, 0), b));
   }
@@ -201,5 +255,16 @@ export function brokerCommissionCsv(report: BrokerCommissionReport, lookups: Bro
   return `﻿${out.join('\r\n')}\r\n`;
 }
 
+export const POLICY_STATUS_LABELS: Record<ReportPolicyStatus, string> = { active: 'Active', pending: 'Pending', cancelled: 'Cancelled', expired: 'Expired', unknown: 'Status not known' };
+export function statusSummary(c: Partial<Record<ReportPolicyStatus, number>>): string {
+  return STATUSES.filter((s) => c[s]).map((s) => `${POLICY_STATUS_LABELS[s]} ${c[s]}`).join(', ');
+}
+/** Customer name, or the insured name of a past policy not linked to a customer record. */
+export function customerLabel(c: Pick<BrokerCommissionClientRow, 'clientId' | 'insuredName'>, clientName: (id: string) => string): string {
+  if (c.clientId === NO_CLIENT) return '(no customer)';
+  if (c.clientId.startsWith(PAST)) return `${c.insuredName ?? c.clientId.slice(PAST.length)} (not in customer list)`;
+  return clientName(c.clientId);
+}
+export const isPastKey = (id: string) => id.startsWith(PAST);
 export const isNoClient = (id: string) => id === NO_CLIENT;
 export const isNoPolicy = (id: string) => id === NO_POLICY;
