@@ -50,31 +50,40 @@ export function BrokerBuyoutPage() {
   const [brokerFilter, setBrokerFilter] = useState('');
   const [flagFilter, setFlagFilter] = useState<'all' | 'material' | AdvanceFlagCode>('all');
   const [q, setQ] = useState('');
+  const [scope, setScope] = useState<'owned_active' | 'assigned' | 'all'>('owned_active');
   const [open, setOpen] = useState<string | null>(null);
   const [form, setForm] = useState<{ policy: Policy; advance?: BrokerAdvance } | null>(null);
   const [tab, setTab] = useState<'settlement' | 'commission' | 'review' | 'import'>('settlement');
 
   const reviews = useMemo(() => {
     const withAdvances = new Set(advances.map((a) => a.policyId));
+    // Every policy in the book is reviewable (cancelled and expired policies can carry advances too);
+    // the "Policies" filter below decides what is listed.
     return policies
-      .filter((p) => ((p.brokerId || UNASSIGNED_BROKER_ID) !== UNASSIGNED_BROKER_ID && p.status === 'active') || withAdvances.has(p.id))
-      .map((p) => ({ policy: p, r: reviewPolicyAdvances({ policy: { ...p, brokerId: p.brokerId || UNASSIGNED_BROKER_ID }, terms: terms.get(p.id) ?? [], advances, brokerShareBps: (id) => brokerById.get(id)?.shareBps ?? 0, asOf }) }));
+      .map((p) => ({ policy: p, hasAdvances: withAdvances.has(p.id), r: reviewPolicyAdvances({ policy: { ...p, brokerId: p.brokerId || UNASSIGNED_BROKER_ID }, terms: terms.get(p.id) ?? [], advances, brokerShareBps: (id) => brokerById.get(id)?.shareBps ?? 0, asOf }) }));
   }, [policies, advances, terms, brokerById, asOf]);
 
   if (!isAdmin) return <PageHeader title="Broker Buyout" subtitle="Owners only." />;
   if (!ready) return <p className="text-sm text-slate-500">Loading…</p>;
 
-  const shown = reviews.filter(({ policy, r }) => {
-    if (brokerFilter && policy.brokerId !== brokerFilter) return false;
+  const t = q.trim().toLowerCase();
+  const assigned = (p: Policy) => (p.brokerId || UNASSIGNED_BROKER_ID) !== UNASSIGNED_BROKER_ID;
+  const paidBroker = new Set(advances.map((a) => `${a.policyId}|${a.brokerId}`));
+  const shown = reviews.filter(({ policy, r, hasAdvances }) => {
+    // A search looks across every policy in the book, whatever its status or broker assignment.
+    if (!t) {
+      if (scope === 'owned_active' && !((assigned(policy) && policy.status === 'active') || hasAdvances)) return false;
+      if (scope === 'assigned' && !(assigned(policy) || hasAdvances)) return false;
+    }
+    if (brokerFilter && policy.brokerId !== brokerFilter && !(t && !assigned(policy)) && !paidBroker.has(`${policy.id}|${brokerFilter}`)) return false;
     if (flagFilter === 'material' && !r.material) return false;
     if (flagFilter !== 'all' && flagFilter !== 'material' && !r.flags.includes(flagFilter)) return false;
-    const t = q.trim().toLowerCase();
-    if (t && !`${policy.policyNumber} ${clientById.get(policy.clientId)?.name ?? ''}`.toLowerCase().includes(t)) return false;
+    if (t && !`${policy.policyNumber} ${(policy.alternateNumbers ?? []).join(' ')} ${clientById.get(policy.clientId)?.name ?? ''}`.toLowerCase().includes(t)) return false;
     return true;
   });
   const owned = reviews.filter(({ policy }) => policy.brokerId && policy.brokerId !== UNASSIGNED_BROKER_ID && policy.status === 'active');
   const missing = owned.filter(({ r }) => r.flags.includes('missing_advance')).length;
-  const material = reviews.filter(({ r }) => r.material).length;
+  const material = reviews.filter(({ policy, r, hasAdvances }) => ((assigned(policy) && policy.status === 'active') || hasAdvances) && r.material).length;
 
   return (
     <div className="space-y-6">
@@ -93,11 +102,12 @@ export function BrokerBuyoutPage() {
       </div>
       {tab === 'settlement' ? <BuyoutSettlement advances={advances} terms={terms} /> : tab === 'commission' ? <BrokerCommissionReport advances={advances} /> : tab === 'import' ? <AdvanceImport /> : (
         <Card>
-          <div className="mb-3 grid grid-cols-2 gap-3 md:grid-cols-4">
+          <div className="mb-3 grid grid-cols-2 gap-3 md:grid-cols-5">
             <Field label="Review as of" hint="Which term is current; the closing date later"><TextInput type="date" value={asOf} onChange={(e) => setAsOf(e.target.value || today())} /></Field>
             <Field label="Broker"><Select value={brokerFilter} onChange={(e) => setBrokerFilter(e.target.value)} placeholder="All" options={brokers.filter((b) => b.id !== UNASSIGNED_BROKER_ID).map((b) => ({ value: b.id, label: b.name }))} /></Field>
             <Field label="Issues"><Select value={flagFilter} onChange={(e) => setFlagFilter(e.target.value as typeof flagFilter)} options={[{ value: 'all', label: 'All policies' }, { value: 'material', label: 'Requiring review' }, ...Object.entries(ADVANCE_FLAG_TEXT).map(([k, v]) => ({ value: k, label: v }))]} /></Field>
-            <Field label="Search"><TextInput value={q} onChange={(e) => setQ(e.target.value)} placeholder="Policy or customer" /></Field>
+            <Field label="Policies" hint={t ? 'Search covers every policy' : undefined}><Select value={scope} onChange={(e) => setScope(e.target.value as typeof scope)} options={[{ value: 'owned_active', label: 'Broker-owned active' }, { value: 'assigned', label: 'Broker-owned, any status' }, { value: 'all', label: 'All policies (incl. unassigned)' }]} /></Field>
+            <Field label="Search" hint="Searches every policy, any status"><TextInput value={q} onChange={(e) => setQ(e.target.value)} placeholder="Policy number or customer" /></Field>
           </div>
           <div className="overflow-x-auto">
             <table className="min-w-full text-sm">
@@ -106,8 +116,8 @@ export function BrokerBuyoutPage() {
                 {shown.slice(0, 500).map(({ policy, r }) => (
                   <Fragment key={policy.id}>
                     <tr className="border-t border-slate-100 align-top">
-                      <td className="py-1.5 pr-3"><div className="font-medium">{displayName(clientById.get(policy.clientId)?.name) || policy.clientId}</div><div className="font-mono text-xs text-slate-600">{policy.policyNumber} · {carrierById.get(policy.carrierId)?.name ?? ''}</div></td>
-                      <td className="pr-3">{brokerById.get(policy.brokerId)?.name ?? policy.brokerId}<div className="text-xs text-slate-500">{(r.applicableShareBps / 100).toFixed(2)}%</div></td>
+                      <td className="py-1.5 pr-3"><div className="font-medium">{displayName(clientById.get(policy.clientId)?.name) || policy.clientId}</div><div className="font-mono text-xs text-slate-600">{policy.policyNumber} · {carrierById.get(policy.carrierId)?.name ?? ''}</div>{policy.status !== 'active' && <Badge tone={policy.status === 'cancelled' ? 'red' : 'amber'}>{policy.status}</Badge>}</td>
+                      <td className="pr-3">{assigned(policy) ? (brokerById.get(policy.brokerId)?.name ?? policy.brokerId) : <span className="text-slate-500">Unassigned</span>}<div className="text-xs text-slate-500">{(r.applicableShareBps / 100).toFixed(2)}%</div></td>
                       <td className="pr-3 text-xs">{r.term ? `${r.term.effectiveDate} → ${r.term.expirationDate}` : '—'}{r.term && <div className="text-slate-500">from {r.term.source === 'terms' ? 'term history' : 'policy dates'}</div>}</td>
                       <td className="pr-3 text-right"><Money cents={r.paidCents} /></td>
                       <td className="pr-3 text-right">{r.expectedCents === null ? '—' : <Money cents={r.expectedCents} />}</td>
@@ -126,6 +136,7 @@ export function BrokerBuyoutPage() {
                 ))}
               </tbody>
             </table>
+            {!shown.length && <p className="mt-2 text-sm text-slate-500">{t ? 'No policy in the book matches this search. A cancelled or expired policy that was never imported must be added to the customer (Clients) before an advance can be recorded for it.' : 'No policies for these filters.'}</p>}
             {shown.length > 500 && <p className="mt-2 text-xs text-slate-500">Showing 500 of {shown.length}; narrow the filters.</p>}
           </div>
         </Card>
